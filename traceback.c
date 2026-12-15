@@ -7,6 +7,7 @@
 
 #include "config.h"
 
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <unwind.h>
@@ -53,6 +54,9 @@ unwind(struct _Unwind_Context* context, void* data)
 	}
 	ud->addrs[ud->idx] = pc;
 	ud->idx++;
+	if (ud->idx < ud->max) {
+		ud->addrs[ud->idx] = 0;
+	}
 	return _URC_NO_REASON;
 }
 
@@ -63,14 +67,26 @@ struct cgoTracebackArg {
 	uintptr_t  max;
 };
 
+static __thread volatile sig_atomic_t unwinding
+	__attribute__((tls_model("initial-exec")));
+
 // Gather addresses from the call stack.
 void cgoTraceback(void* parg) {
 	struct cgoTracebackArg* arg = (struct cgoTracebackArg*)(parg);
 	struct unwind_data ud;
+	sigset_t faults, saved;
+
+	// The unwinder faulted on a broken stack and the runtime signal
+	// handler called us again. Leave the addresses gathered so far.
+	if (unwinding) {
+		return;
+	}
+
+	// The list of addresses terminates at a 0.
+	arg->buf[0] = 0;
 
 	// We can only unwind the current stack.
 	if (arg->context != 0) {
-		arg->buf[0] = 0;
 		return;
 	}
 
@@ -79,12 +95,18 @@ void cgoTraceback(void* parg) {
 	ud.addrs = arg->buf;
 	ud.max = arg->max;
 	ud.cfa = 0;
-	_Unwind_Backtrace(unwind, (void*)&ud);
 
-	// The list of addresses terminates at a 0, so make sure there is one.
-	if (ud.idx < 0) {
-		arg->buf[0] = 0;
-	} else if (ud.idx < arg->max) {
-		arg->buf[ud.idx] = 0;
-	}
+	// The libgcc unwinder reads the code at a PC it has no unwind info
+	// for and follows return addresses from the stack. A wild PC or a
+	// smashed stack makes it fault inside the signal handler, where the
+	// kernel kills the process without a report. Unblock the fault
+	// signals so that the runtime handler reports the crash instead.
+	sigemptyset(&faults);
+	sigaddset(&faults, SIGSEGV);
+	sigaddset(&faults, SIGBUS);
+	unwinding = 1;
+	pthread_sigmask(SIG_UNBLOCK, &faults, &saved);
+	_Unwind_Backtrace(unwind, (void*)&ud);
+	pthread_sigmask(SIG_SETMASK, &saved, NULL);
+	unwinding = 0;
 }
