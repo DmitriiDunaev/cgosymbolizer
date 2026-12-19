@@ -7,6 +7,7 @@
 
 #include "config.h"
 
+#include <setjmp.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -67,7 +68,7 @@ struct cgoTracebackArg {
 	uintptr_t  max;
 };
 
-static __thread volatile sig_atomic_t unwinding
+static __thread sigjmp_buf* volatile unwind_env
 	__attribute__((tls_model("initial-exec")));
 
 // Gather addresses from the call stack.
@@ -75,11 +76,11 @@ void cgoTraceback(void* parg) {
 	struct cgoTracebackArg* arg = (struct cgoTracebackArg*)(parg);
 	struct unwind_data ud;
 	sigset_t faults, saved;
+	sigjmp_buf env;
 
-	// The unwinder faulted on a broken stack and the runtime signal
-	// handler called us again. Leave the addresses gathered so far.
-	if (unwinding) {
-		return;
+	// The unwinder faulted: resume the first call with what it gathered.
+	if (unwind_env != NULL) {
+		siglongjmp(*unwind_env, 1);
 	}
 
 	// The list of addresses terminates at a 0.
@@ -96,17 +97,18 @@ void cgoTraceback(void* parg) {
 	ud.max = arg->max;
 	ud.cfa = 0;
 
-	// The libgcc unwinder reads the code at a PC it has no unwind info
-	// for and follows return addresses from the stack. A wild PC or a
-	// smashed stack makes it fault inside the signal handler, where the
-	// kernel kills the process without a report. Unblock the fault
-	// signals so that the runtime handler reports the crash instead.
+	// The runtime calls us for every signal that interrupts C code. Wrong
+	// unwind info at that PC, a wild PC or a smashed stack make the libgcc
+	// unwinder fault: jump back here and let the runtime handle the
+	// original signal. The unwinder holds no lock (_dl_find_object).
 	sigemptyset(&faults);
 	sigaddset(&faults, SIGSEGV);
 	sigaddset(&faults, SIGBUS);
-	unwinding = 1;
 	pthread_sigmask(SIG_UNBLOCK, &faults, &saved);
-	_Unwind_Backtrace(unwind, (void*)&ud);
+	if (sigsetjmp(env, 0) == 0) {
+		unwind_env = &env;
+		_Unwind_Backtrace(unwind, (void*)&ud);
+	}
+	unwind_env = NULL;
 	pthread_sigmask(SIG_SETMASK, &saved, NULL);
-	unwinding = 0;
 }
